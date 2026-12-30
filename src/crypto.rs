@@ -2,6 +2,11 @@ use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
 use constant_time_eq::constant_time_eq;
 use js_sys::Uint8Array;
 use pbkdf2::pbkdf2_hmac;
+use rand::{
+    distr::{Alphanumeric, SampleString},
+    rngs::{StdRng, SysRng},
+    SeedableRng,
+};
 use sha2::Sha256;
 use wasm_bindgen::{JsCast, JsValue};
 use wasm_bindgen_futures::JsFuture;
@@ -58,6 +63,56 @@ pub fn pbkdf2_sha256(
     let mut out = vec![0u8; dk_len];
     pbkdf2_hmac::<Sha256>(password, salt, iterations, &mut out);
     Ok(out)
+}
+
+/// Derives a key using PBKDF2-HMAC-SHA256 via Web Crypto API (hardware-accelerated, zero CPU cost).
+///
+/// Workers WebCrypto limits PBKDF2 to <= 100,000 iterations.
+/// Use for Send passwords and other low-iteration use cases.
+pub async fn webcrypto_pbkdf2_sha256(
+    password: &[u8],
+    salt: &[u8],
+    iterations: u32,
+    key_length_bits: u32,
+) -> Result<Vec<u8>, AppError> {
+    let subtle = subtle_crypto()?;
+    // Import the password as a raw key material
+    let password_array = Uint8Array::new_from_slice(password);
+    let base_key = JsFuture::from(
+        subtle
+            .import_key_with_str(
+                "raw",
+                password_array.as_ref(),
+                "PBKDF2",
+                false,
+                &js_sys::Array::of1(&JsValue::from_str("deriveBits")),
+            )
+            .map_err(|e| AppError::Crypto(format!("PBKDF2 import_key failed: {e:?}")))?,
+    )
+    .await
+    .map_err(|e| AppError::Crypto(format!("PBKDF2 import_key await failed: {e:?}")))?;
+    let salt_array = Uint8Array::new_from_slice(salt);
+    // Define PBKDF2 parameters
+    let derive_params = web_sys::Pbkdf2Params::new(
+        "PBKDF2",
+        JsValue::from_str("SHA-256").as_ref(),
+        iterations,
+        salt_array.as_ref(),
+    );
+    // Derive the bits
+    let derived = JsFuture::from(
+        subtle
+            .derive_bits_with_object(
+                derive_params.as_ref(),
+                &CryptoKey::from(base_key),
+                key_length_bits,
+            )
+            .map_err(|e| AppError::Crypto(format!("PBKDF2 deriveBits failed: {e:?}")))?,
+    )
+    .await
+    .map_err(|e| AppError::Crypto(format!("PBKDF2 deriveBits await failed: {e:?}")))?;
+
+    Ok(Uint8Array::new(&derived).to_vec())
 }
 
 /// Generates a cryptographically secure random salt.
@@ -266,7 +321,26 @@ pub fn generate_recovery_code() -> Result<String, AppError> {
     Ok(base32_encode(&bytes.to_vec()))
 }
 
+/// Generates a 30-character alphanumeric personal API key, matching Vaultwarden's format.
+pub fn generate_api_key() -> Result<String, AppError> {
+    let mut rng = StdRng::try_from_rng(&mut SysRng)
+        .map_err(|error| AppError::Crypto(format!("Failed to seed API key generator: {error}")))?;
+    Ok(Alphanumeric.sample_string(&mut rng, 30))
+}
+
 /// Constant-time string comparison wrapper.
 pub fn ct_eq(a: &str, b: &str) -> bool {
     constant_time_eq(a.as_bytes(), b.as_bytes())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::generate_api_key;
+
+    #[test]
+    fn api_key_is_30_ascii_alphanumeric_characters() {
+        let key = generate_api_key().unwrap();
+        assert_eq!(key.len(), 30);
+        assert!(key.bytes().all(|byte| byte.is_ascii_alphanumeric()));
+    }
 }
